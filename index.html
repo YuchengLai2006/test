@@ -113,7 +113,7 @@
   .overlay.hidden { opacity: 0; pointer-events: none; }
   .overlay h2 { margin: 0 0 8px; font-size: clamp(24px, 6vw, 34px); }
   .overlay p { margin: 0 0 16px; color: var(--muted); line-height: 1.6; font-size: 15px; }
-  .overlay .final-score { font-size: 44px; font-weight: 900; color: var(--gold); line-height: 1; margin-bottom: 6px; }
+  .overlay .final-score { font-size: 44px; font-weight: 900; color: var(--gold); line-height: 1; margin-bottom: 6px; display:none; }
   .overlay .new-record {
     display: none; background: var(--gold); color: #451a03;
     font-weight: 800; font-size: 13px; padding: 4px 12px; border-radius: 999px; margin-bottom: 12px;
@@ -128,7 +128,6 @@
     font-family: inherit; font-size: 12px; color: var(--text);
   }
 
-  /* 手機方向鍵 */
   .dpad {
     display: none;
     margin: 16px auto 0;
@@ -239,32 +238,150 @@
 
   let difficulty = "normal";
   let soundOn = true;
-  let obstaclesEnabled = localStorage.getItem("snake-obstacles") !== "0";
   let best = Number(localStorage.getItem("snake-best") || 0);
   bestEl.textContent = best;
 
-  // 遊戲狀態
-  let state = "ready"; // ready | playing | paused | gameover
-  let snake, prevSnake, dir, dirQueue, food, bonus, bonusExpiresAt;
-  let obstacles = new Set(); // 存 "x,y" 字串
-  let score, foodsEaten, tickMs, lastStepTime = 0, lastFrameTime = 0, bonusRemainingOnPause = 0;
-  let audioCtx = null;
+  let obstaclesEnabled = localStorage.getItem("snake-obstacles") !== "0";
+  let laserActive = false;
+  let laserDirection = { x: 1, y: 0 };
+  let laserTimer = 0;
+  let laserCharges = 2;
 
   const same = (a, b) => a.x === b.x && a.y === b.y;
   const keyOf = (x, y) => x + "," + y;
-  const randFreeCell = () => {
-    const occupied = new Set(snake.map(s => keyOf(s.x, s.y)));
-    if (food) occupied.add(keyOf(food.x, food.y));
-    if (bonus) occupied.add(keyOf(bonus.x, bonus.y));
-    obstacles.forEach(k => occupied.add(k));
-    const free = [];
-    for (let x = 0; x < COLS; x++)
-      for (let y = 0; y < ROWS; y++)
-        if (!occupied.has(keyOf(x, y))) free.push({ x, y });
-    return free.length ? free[Math.floor(Math.random() * free.length)] : null;
-  };
+  const keyObstacle = (x, y) => "O:" + x + "," + y;
+  const keyLaser = (x, y) => "L:" + x + "," + y;
 
-  // 從蛇頭 BFS，計算扣掉障礙物與蛇身（尾巴可視為會移動）後仍可到達的格子
+  // ---------- 繪圖輔助 ----------
+
+  function drawObstacles() {
+    obstacles.forEach((k) => {
+      const [x, y] = k.split(",").map(Number);
+      const px = x * CELL, py = y * CELL;
+      ctx.fillStyle = "#64748b";
+      ctx.fillRect(px + 2, py + 2, CELL - 4, CELL - 4);
+      ctx.fillStyle = "#475569";
+      ctx.fillRect(px + 2, py + CELL - 8, CELL - 4, 6);
+      ctx.fillStyle = "rgba(255,255,255,0.20)";
+      ctx.fillRect(px + 2, py + 2, CELL - 4, 4);
+      ctx.strokeStyle = "#1e293b";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(px + 2, py + 2, CELL - 4, CELL - 4);
+      const h = (x * 7 + y * 13) % 3;
+      ctx.strokeStyle = "rgba(15,23,42,0.55)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      if (h === 0) {
+        ctx.moveTo(px + 7, py + 5); ctx.lineTo(px + 11, py + 11); ctx.lineTo(px + 9, py + 17);
+      } else if (h === 1) {
+        ctx.moveTo(px + 6, py + 14); ctx.lineTo(px + 12, py + 9); ctx.lineTo(px + 18, py + 12);
+      } else {
+        ctx.moveTo(px + 8, py + 6); ctx.lineTo(px + 13, py + 12); ctx.lineTo(px + 17, py + 18);
+      }
+      ctx.stroke();
+    });
+  }
+
+  function drawFood(px, py) {
+    const cx = px + CELL / 2, cy = py + CELL / 2 + 2;
+    const pulse = 1 + Math.sin(performance.now() / 180) * 0.08;
+    ctx.save();
+    ctx.translate(cx, cy); ctx.scale(pulse, pulse);
+    const grad = ctx.createRadialGradient(-4, -5, 2, 0, 0, 11);
+    grad.addColorStop(0, "#fca5a5"); grad.addColorStop(0.5, "#ef4444"); grad.addColorStop(1, "#b91c1c");
+    ctx.fillStyle = grad;
+    ctx.beginPath(); ctx.arc(0, 1, 9, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#92400e"; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(0, -6); ctx.quadraticCurveTo(2, -10, 4, -11); ctx.stroke();
+    ctx.fillStyle = "#4ade80";
+    ctx.beginPath(); ctx.ellipse(6, -9, 5, 2.8, -0.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.55)";
+    ctx.beginPath(); ctx.ellipse(-4, -3, 3, 2, -0.6, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawStar(px, py, now, remain) {
+    const cx = px + CELL / 2, cy = py + CELL / 2;
+    const urgent = remain < 2500;
+    if (urgent && Math.floor(now / 150) % 2 === 0) return;
+    const pulse = 1 + Math.sin(now / 130) * 0.12;
+    ctx.save();
+    ctx.translate(cx, cy); ctx.scale(pulse, pulse); ctx.rotate(now / 900);
+    ctx.fillStyle = "#fbbf24";
+    ctx.strokeStyle = "#b45309"; ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const rad = i % 2 === 0 ? 11 : 5;
+      const a = (i * Math.PI) / 5 - Math.PI / 2;
+      const x = Math.cos(a) * rad, y = Math.sin(a) * rad;
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.restore();
+    if (remain > 0) {
+      const w = CELL - 4, frac = Math.max(0, remain / 6000);
+      ctx.fillStyle = "rgba(255,255,255,0.25)";
+      ctx.fillRect(px + 2, py + CELL - 3, w, 3);
+      ctx.fillStyle = urgent ? "#f87171" : "#fbbf24";
+      ctx.fillRect(px + 2, py + CELL - 3, w * frac, 3);
+    }
+  }
+
+  function drawLaser() {
+    if (!laserActiveNow) return;
+    const [dx, dy] = laserDirection;
+    ctx.strokeStyle = laserCharges >= 3 ? "#22c55e" : laserCharges >= 1 ? "#fbbf24" : "#f87171";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    const startX = snake[0].x * CELL + CELL / 2;
+    const startY = snake[0].y * CELL + CELL / 2;
+    let travelX = snake[0].x, travelY = snake[0].y;
+    let stepX = dx === 0 ? 0 : dx > 0 ? 1 : -1;
+    let stepY = dy === 0 ? 0 : dy > 0 ? 1 : -1;
+    while (travelX >= 0 && travelX < COLS && travelY >= 0 && travelY < ROWS) {
+      travelX += stepX; travelY += stepY;
+    }
+    travelX -= stepX; travelY -= stepY;
+    const endX = travelX * CELL + CELL / 2;
+    const endY = travelY * CELL + CELL / 2;
+    ctx.moveTo(startX, startY);
+    ctx.lineTo(endX, endY);
+    ctx.stroke();
+  }
+
+  // ---------- 遊戲狀態與重設 ----------
+
+  let state = "ready";
+  let snake, prevSnake, dir, dirQueue, food, bonus, bonusExpiresAt;
+  let score, foodsEaten, tickMs, lastStepTime = 0, lastFrameTime = 0;
+  let audioCtx = null;
+  let obstacles = new Set(); // 存 "x,y" 字串
+
+  function reset() {
+    const cy = Math.floor(ROWS / 2);
+    snake = [{ x: 8, y: cy }, { x: 7, y: cy }, { x: 6, cy }];
+    prevSnake = snake.map(s => ({ ...s }));
+    dir = { x: 1, y: 0 };
+    dirQueue = [];
+    score = 0; foodsEaten = 0;
+    tickMs = DIFFICULTIES[difficulty].base;
+    bonus = null; bonusExpiresAt = 0;
+    food = null;
+    obstacles = new Set();
+    laserActive = false;
+    laserDirection = { x: 1, y: 0 };
+    laserTimer = 0;
+    laserCharges = 2;
+    generateObstacles();
+    const reach = reachableCells();
+    for (let i = 0; i < 40 && !food; i++) {
+      const c = randFreeCell();
+      if (c && reach.has(keyOf(c.x, c.y))) food = c;
+    }
+    if (!food) food = randFreeCell();
+    updateStats();
+  }
+
   function reachableCells() {
     const blocked = new Set(obstacles);
     for (let i = 1; i < snake.length - 1; i++) blocked.add(keyOf(snake[i].x, snake[i].y));
@@ -282,7 +399,6 @@
     return seen;
   }
 
-  // 檢查新放的障礙物不會把場地堵死（至少保留可達比例，且食物/星星仍可到達）
   function placementOk(minRatio) {
     const reach = reachableCells();
     const totalFree = COLS * ROWS - obstacles.size - snake.length;
@@ -311,10 +427,8 @@
   }
 
   function generateObstacles() {
-    obstacles = new Set();
     if (!obstaclesEnabled) return;
     const target = DIFFICULTIES[difficulty].obstacles;
-    // 初始生成要求較寬鬆的連通比例，但要避開蛇身周圍，開局不應直接撞上
     let placed = 0, tries = 0;
     while (placed < target && tries < 600) {
       tries++;
@@ -329,31 +443,12 @@
     }
   }
 
-  function reset() {
-    const cy = Math.floor(ROWS / 2);
-    snake = [{ x: 8, y: cy }, { x: 7, y: cy }, { x: 6, y: cy }];
-    prevSnake = snake.map(s => ({ ...s }));
-    dir = { x: 1, y: 0 };
-    dirQueue = [];
-    score = 0; foodsEaten = 0;
-    tickMs = DIFFICULTIES[difficulty].base;
-    bonus = null; bonusExpiresAt = 0;
-    food = null;
-    generateObstacles();
-    // 首顆食物優先選在可到達的格子，避免出生在被障礙物圍住的死角
-    const reach = reachableCells();
-    for (let i = 0; i < 40 && !food; i++) {
-      const c = randFreeCell();
-      if (c && reach.has(keyOf(c.x, c.y))) food = c;
-    }
-    if (!food) food = randFreeCell();
-    updateStats();
-  }
-
   function updateStats() {
     scoreEl.textContent = score;
     lengthEl.textContent = snake.length;
     levelEl.textContent = 1 + Math.floor(foodsEaten / 5);
+    obstacleBtn.textContent = obstaclesEnabled ? "🧱 障礙物：開" : "🧱 障礙物：關";
+    obstacleBtn.style.opacity = obstaclesEnabled ? "1" : "0.55";
   }
 
   function beep(freq, dur = 0.08, type = "sine", vol = 0.12) {
@@ -371,9 +466,11 @@
     } catch (e) { /* 音效不可用時靜默 */ }
   }
 
+  // ---------- 操作 ----------
+
   function setDirection(x, y) {
     const last = dirQueue.length ? dirQueue[dirQueue.length - 1] : dir;
-    if (last.x === -x && last.y === -y) return; // 不能 180 度掉頭
+    if (last.x === -x && last.y === -y) return;
     if (last.x === x && last.y === y) return;
     if (dirQueue.length < 3) dirQueue.push({ x, y });
   }
@@ -381,6 +478,10 @@
   function step() {
     if (dirQueue.length) dir = dirQueue.shift();
     prevSnake = snake.map(s => ({ ...s }));
+
+    // 雷射射線倒數計時，歸零即射出一束
+    if (laserTimer > 0) laserTimer -= tickMs;
+    const laserActiveNow = laserTimer > 0;
 
     const head = { x: snake[0].x + dir.x, y: snake[0].y + dir.y };
 
@@ -395,6 +496,41 @@
       return;
     }
 
+    // 雷射光實體檢測
+    if (laserActiveNow) {
+      const [dx, dy] = laserDirection;
+      let cx = head.x + (dx > 0 ? 1 : dx < 0 ? -1 : 0);
+      let cy = head.y + (dy > 0 ? 1 : dy < 0 ? -1 : 0);
+      while (cx >= 0 && cx < COLS && cy >= 0 && cy < ROWS) {
+        const k = keyOf(cx, cy);
+        const obsKey = keyObstacle(cx, cy);
+        let hit = null;
+        if (food && keyOf(food.x, food.y) === k) hit = "food";
+        if (bonus && keyOf(bonus.x, bonus.y) === k) hit = "bonus";
+        if (obstacles.has(obsKey)) hit = "obstacle";
+        const inSnake = snake.some((s, i) => i > 0 && i < snake.length - 1 && same(s, { x: cx, y: cy }));
+        if (hit || inSnake) {
+          if (hit === "food") {
+            score += 10; foodsEaten++;
+            beep(660, 0.07, "sine");
+            setTimeout(() => beep(880, 0.06, "sine", 0.08), 45);
+            food = null;
+          } else if (hit === "bonus") {
+            score += 50; beep(1046, 0.09, "triangle", 0.14);
+            setTimeout(() => beep(1318, 0.12, "triangle", 0.12), 70);
+            bonus = null;
+          } else if (hit === "obstacle") {
+            obstacles.delete(obsKey);
+          }
+          break;
+        }
+        cx += dx > 0 ? 1 : dx < 0 ? -1 : 0;
+        cy += dy > 0 ? 1 : dy < 0 ? -1 : 0;
+      }
+      laserTimer = 0; // 掃描結束歸零
+    }
+
+    // 正常移動蛇身
     snake.unshift(head);
 
     if (same(head, food)) {
@@ -402,30 +538,33 @@
       beep(660, 0.07, "sine");
       setTimeout(() => beep(880, 0.06, "sine", 0.08), 45);
       food = randFreeCell();
-      // 每吃 5 顆食物出現一次限時獎勵
       if (foodsEaten % 5 === 0 && !bonus) {
         bonus = randFreeCell();
         bonusExpiresAt = performance.now() + 6000;
       }
-      // 升等時新增障礙物（避開蛇頭附近，且不會堵死場地）
-      if (foodsEaten % 5 === 0 && obstaclesEnabled) {
-        tryAddObstacle(4);
-        tryAddObstacle(4);
-      }
-      // 加速
       const diff = DIFFICULTIES[difficulty];
       tickMs = Math.max(diff.min, tickMs - 4);
+      laserCharges = Math.min(5, laserCharges + 1);
     } else if (bonus && same(head, bonus)) {
-      score += 50;
+      score += 50; foodsEaten++;
       beep(1046, 0.09, "triangle", 0.14);
       setTimeout(() => beep(1318, 0.12, "triangle", 0.12), 70);
       bonus = null;
+      laserCharges = Math.min(5, laserCharges + 1);
     } else {
       snake.pop();
     }
+    // 若上一步有吃 bonus（或普通食物），且還有 charges，自動啟動雷射（3 秒後射出）
+    if (laserCharges > 0 && !laserActiveNow) {
+      laserActive = true;
+      laserCharges--;
+      laserDirection = { x: 1, y: 0 };
+      laserTimer = 3000;
+    }
+
     updateStats();
 
-    if (!food) { gameOver(true); } // 佈滿整塊場地 = 全破關
+    if (!food) { gameOver(true); }
   }
 
   function startGame() {
@@ -484,7 +623,8 @@
     overlay.classList.remove("hidden");
   }
 
-  // ---------- 繪圖 ----------
+  // ---------- 繪圖主迴圈 ----------
+
   function draw(now) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -510,6 +650,9 @@
     // 障礙物（石塊）
     drawObstacles();
 
+    // 雷射光
+    drawLaser();
+
     // 食物（蘋果）
     if (food) drawFood(food.x * CELL, food.y * CELL, now);
 
@@ -524,7 +667,6 @@
     for (let i = snake.length - 1; i >= 0; i--) {
       const cur = snake[i];
       const prev = prevSnake[Math.min(i, prevSnake.length - 1)] || cur;
-      // 新生頭部上一幀不存在時，用頭前一格補位避免跳躍
       const from = (i === 0 && prevSnake.length && same(prev, snake[1] || prev)) ? prev : prev;
       const gx = from.x + (cur.x - from.x) * t;
       const gy = from.y + (cur.y - from.y) * t;
@@ -550,7 +692,7 @@
 
   function drawEyes(cx, cy, r) {
     const ex = dir.x, ey = dir.y;
-    const px = -ey, py = ex; // 垂直方向
+    const px = -ey, py = ex;
     ctx.fillStyle = "#ffffff";
     for (const s of [-1, 1]) {
       const eyeX = cx + ex * r * 0.35 + px * s * r * 0.42;
@@ -562,100 +704,20 @@
     }
   }
 
-  function drawObstacles() {
-    obstacles.forEach((k) => {
-      const [x, y] = k.split(",").map(Number);
-      const px = x * CELL, py = y * CELL;
-      // 石塊本體與上下陰影
-      ctx.fillStyle = "#64748b";
-      ctx.fillRect(px + 2, py + 2, CELL - 4, CELL - 4);
-      ctx.fillStyle = "#475569";
-      ctx.fillRect(px + 2, py + CELL - 8, CELL - 4, 6);
-      ctx.fillStyle = "rgba(255,255,255,0.20)";
-      ctx.fillRect(px + 2, py + 2, CELL - 4, 4);
-      ctx.strokeStyle = "#1e293b";
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(px + 2, py + 2, CELL - 4, CELL - 4);
-      // 裂紋（依座標固定變化，不會閃爍）
-      const h = (x * 7 + y * 13) % 3;
-      ctx.strokeStyle = "rgba(15,23,42,0.55)";
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      if (h === 0) {
-        ctx.moveTo(px + 7, py + 5); ctx.lineTo(px + 11, py + 11); ctx.lineTo(px + 9, py + 17);
-      } else if (h === 1) {
-        ctx.moveTo(px + 6, py + 14); ctx.lineTo(px + 12, py + 9); ctx.lineTo(px + 18, py + 12);
-      } else {
-        ctx.moveTo(px + 8, py + 6); ctx.lineTo(px + 13, py + 12); ctx.lineTo(px + 17, py + 18);
-      }
-      ctx.stroke();
-    });
-  }
-
-  function drawFood(px, py) {
-    const cx = px + CELL / 2, cy = py + CELL / 2 + 2;
-    const pulse = 1 + Math.sin(performance.now() / 180) * 0.08;
-    ctx.save();
-    ctx.translate(cx, cy); ctx.scale(pulse, pulse);
-    // 蘋果身
-    const grad = ctx.createRadialGradient(-4, -5, 2, 0, 0, 11);
-    grad.addColorStop(0, "#fca5a5"); grad.addColorStop(0.5, "#ef4444"); grad.addColorStop(1, "#b91c1c");
-    ctx.fillStyle = grad;
-    ctx.beginPath(); ctx.arc(0, 1, 9, 0, Math.PI * 2); ctx.fill();
-    // 梗與葉子
-    ctx.strokeStyle = "#92400e"; ctx.lineWidth = 2.5;
-    ctx.beginPath(); ctx.moveTo(0, -6); ctx.quadraticCurveTo(2, -10, 4, -11); ctx.stroke();
-    ctx.fillStyle = "#4ade80";
-    ctx.beginPath(); ctx.ellipse(6, -9, 5, 2.8, -0.5, 0, Math.PI * 2); ctx.fill();
-    // 高光
-    ctx.fillStyle = "rgba(255,255,255,0.55)";
-    ctx.beginPath(); ctx.ellipse(-4, -3, 3, 2, -0.6, 0, Math.PI * 2); ctx.fill();
-    ctx.restore();
-  }
-
-  function drawStar(px, py, now, remain) {
-    const cx = px + CELL / 2, cy = py + CELL / 2;
-    const urgent = remain < 2500;
-    if (urgent && Math.floor(now / 150) % 2 === 0) return; // 快消失時閃爍
-    const pulse = 1 + Math.sin(now / 130) * 0.12;
-    ctx.save();
-    ctx.translate(cx, cy); ctx.scale(pulse, pulse); ctx.rotate(now / 900);
-    ctx.fillStyle = "#fbbf24";
-    ctx.strokeStyle = "#b45309"; ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    for (let i = 0; i < 10; i++) {
-      const rad = i % 2 === 0 ? 11 : 5;
-      const a = (i * Math.PI) / 5 - Math.PI / 2;
-      const x = Math.cos(a) * rad, y = Math.sin(a) * rad;
-      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-    }
-    ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.restore();
-
-    // 剩餘時間條
-    if (remain > 0) {
-      const w = CELL - 4, frac = Math.max(0, remain / 6000);
-      ctx.fillStyle = "rgba(255,255,255,0.25)";
-      ctx.fillRect(px + 2, py + CELL - 3, w, 3);
-      ctx.fillStyle = urgent ? "#f87171" : "#fbbf24";
-      ctx.fillRect(px + 2, py + CELL - 3, w * frac, 3);
-    }
-  }
-
   function loop(now) {
     requestAnimationFrame(loop);
     if (state === "playing") {
       if (bonus && now > bonusExpiresAt) bonus = null;
-      if (now - lastStepTime >= tickMs) {
+      if (laserTimer > 0 && now - lastStepTime >= tickMs) {
         lastStepTime = now;
         step();
       }
     }
     draw(now);
-    lastFrameTime = now;
   }
 
-  // ---------- 操作 ----------
+  // ---------- 操作綁定 ----------
+
   function onPrimaryAction() {
     if (state === "ready" || state === "gameover") startGame();
     else if (state === "playing") pauseGame();
@@ -678,18 +740,18 @@
     if (soundOn) beep(660, 0.06);
   });
 
-  function updateObstacleBtn() {
-    obstacleBtn.textContent = obstaclesEnabled ? "🧱 障礙物：開" : "🧱 障礙物：關";
-    obstacleBtn.style.opacity = obstaclesEnabled ? "1" : "0.55";
-  }
   obstacleBtn.addEventListener("click", () => {
     obstaclesEnabled = !obstaclesEnabled;
     localStorage.setItem("snake-obstacles", obstaclesEnabled ? "1" : "0");
     updateObstacleBtn();
-    // 開關即時套用：遊戲中切換會以新設定重新開始
     if (state === "playing" || state === "paused") startGame();
     else reset();
   });
+
+  function updateObstacleBtn() {
+    obstacleBtn.textContent = obstaclesEnabled ? "🧱 障礙物：開" : "🧱 障礙物：關";
+    obstacleBtn.style.opacity = obstaclesEnabled ? "1" : "0.55";
+  }
 
   $("difficultySeg").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-diff]");
@@ -697,7 +759,7 @@
     difficulty = btn.dataset.diff;
     document.querySelectorAll("#difficultySeg button").forEach(b =>
       b.classList.toggle("active", b === btn));
-    if (state === "playing" || state === "paused") startGame(); // 立即以新難度重開
+    if (state === "playing" || state === "paused") startGame();
     else { reset(); }
   });
 
@@ -748,15 +810,15 @@
     }
   }, { passive: false });
 
-  // 手機方向鍵（支援連續點擊）
+  // 手機方向鍵
   const DIRS = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
   document.querySelectorAll("#dpad button[data-dir]").forEach((btn) => {
     const press = (e) => {
       e.preventDefault();
       const [x, y] = DIRS[btn.dataset.dir];
       if (state === "ready" || state === "gameover") startGame();
-      if (state === "playing" && !(x === -1 && y === 0 && x === dir.x)) setDirection(x, y);
-      else if (state === "playing") setDirection(x, y);
+      if (state === "playing") setDirection(x, y);
+      else if (state === "paused" || state === "resumed") resumeGame();
     };
     btn.addEventListener("touchstart", press, { passive: false });
     btn.addEventListener("mousedown", press);
